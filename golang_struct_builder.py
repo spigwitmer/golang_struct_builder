@@ -22,9 +22,10 @@ import ida_typeinf
 from ida_funcs import get_func
 from ida_name import get_name_ea, get_name, set_name, \
         SN_PUBLIC, is_in_nlist
-from ida_ua import get_dtype_size
+
 from ida_bytes import get_byte, STRCONV_ESCAPE
 from idaapi import off_flag, enum_flag
+import re
 import sys
 import string
 import logging
@@ -42,7 +43,7 @@ LOG = logging.getLogger('golang_struct_builder')
 
 # other assumptions being made currently:
 # - x86_64 arch
-# - go1.16
+# - go1.19+
 
 PTRSIZE = 8
 INTSIZE = 8
@@ -54,6 +55,14 @@ OFF_CURRENT_SEGMENT = idaapi.opinfo_t()
 OFF_CURRENT_SEGMENT.ri.base = BADADDR
 OFF_CURRENT_SEGMENT.ri.target = BADADDR
 OFF_CURRENT_SEGMENT.ri.flags = ida_nalt.REF_OFF64
+
+# pclntab magic values used for Go version detection
+PCLNTAB_MAGIC_GO118 = 0xFFFFFFF0  # Go 1.18-1.19
+PCLNTAB_MAGIC_GO120 = 0xFFFFFFF1  # Go 1.20+
+
+# Set by detect_go_version() at the start of main().
+# Default assumes the minimum supported version.
+GO_VERSION = (1, 19)
 
 GO_BUILTIN_STRUCTS = [
     # primitives
@@ -131,9 +140,11 @@ GO_BUILTIN_STRUCTS = [
         ('lock', 'go_mutex', None, None, None, None)
         ]),
     ('go_name', [
+        # Go 1.17+ encodes the name length as a ULEB128 varint starting
+        # at byte 1. For names <= 127 bytes (practically all) this is a
+        # single byte, so the struct here approximates the common case.
         ('flags', 1, FF_BYTE|FF_DATA, None, 'go_NameFlags', None),
-        ('length_hi', 1, FF_BYTE|FF_DATA, None, None, None),
-        ('length_lo', 1, FF_BYTE|FF_DATA, None, None, None),
+        ('length', 1, FF_BYTE|FF_DATA, None, None, None),
         ('str', 0, FF_DATA|FF_STRLIT, idaapi.opinfo_t(), None, None)
         ]),
     ('go_tag', [
@@ -165,6 +176,7 @@ GO_BUILTIN_STRUCTS = [
             None, None),
         ('bucket', PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT,
             None, None),
+        ('hasher', PTRSIZE, FF_PTR|FF_DATA, None, None, None),
         ('keysize', 1, FF_BYTE|FF_DATA, None, None, None),
         ('elemsize', 1, FF_BYTE|FF_DATA, None, None, None),
         ('bucketsize', 2, FF_WORD|FF_DATA, None, None, None),
@@ -219,73 +231,52 @@ GO_BUILTIN_STRUCTS = [
         ('fun', 0, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT,
             None, None)
         ]),
-    ('go_runtime_moduledata', [
-        ('pcHeader', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('funcnametab', 'go_slice', None, None, None, None),
-        ('cutab', 'go_slice', None, None, None, None),
-        ('filetab', 'go_slice', None, None, None, None),
-        ('pctab', 'go_slice', None, None, None, None),
-        ('pclntable', 'go_slice', None, None, None, None),
-        ('ftab', 'go_slice', None, None, None, None),
-        ('findfunctab', 8, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('minpc', PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT,
-            None, None),
-        ('maxpc', PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT,
-            None, None),
-        ('text', PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT,
-            None, None),
-        ('etext', PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT,
-            None, None),
-        ('noptrdata', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('enoptrdata', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('data', PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT,
-            None, None),
-        ('edata', PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT,
-            None, None),
-        ('bss', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('ebss', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('noptrbss', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('enoptrbss', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('end', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('gcdata', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('gcbss', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('types', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('etypes', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None),
-        ('textsecmap', 'go_slice', None, None, None, None),
-        ('typelinks', 'go_slice', None, None, None, None),
-        ('itablinks', 'go_slice', None, None, None, None),
-        ('ptab', 'go_slice', None, None, None, None),
-        ('pluginpath', 'go_string', None, None, None, None),
-        ('pkgHashes', 'go_slice', None, None, None, None),
-        ('modulename', 'go_string', None, None, None, None),
-        ('modulehashes', 'go_slice', None, None, None, None),
-        ('hasmain', 1, FF_BYTE|FF_DATA, None, None, None),
-        ('gcdatamask', 'go_runtime_bitvector', None, None, None, None),
-        ('gcbssmask', 'go_runtime_bitvector', None, None, None, None),
-        ('typemap', 'go_hmap', None, None, None, None),
-        ('bad', 1, FF_BYTE|FF_DATA, None, None, None),
-        ('next', PTRSIZE, FF_PTR|FF_DATA|off_flag(),
-            OFF_CURRENT_SEGMENT, None, None)
-        ])
     ]
 
 
 # list of typedata offset ranges (as a tuple) from
 # each moduledata entry in the order that they're found
 GO_TYPES_RANGES = list()
+
+# Go 1.24+ Swiss table map structs — registered conditionally in
+# populate_builtin_structs() when uses_swiss_maps() returns True.
+GO_SWISS_MAP_STRUCTS = [
+    # abi.SwissMapType fields that follow go_type0 in memory (64 bytes)
+    ('go_swiss_maptype', [
+        ('Key',       PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT, None, None),
+        ('Elem',      PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT, None, None),
+        ('Group',     PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT, None, None),
+        ('Hasher',    PTRSIZE, FF_PTR|FF_DATA,            None,               None, None),
+        ('GroupSize', PTRSIZE, FF_QWORD|FF_DATA,          None,               None, None),
+        ('SlotSize',  PTRSIZE, FF_QWORD|FF_DATA,          None,               None, None),
+        ('ElemOff',   PTRSIZE, FF_QWORD|FF_DATA,          None,               None, None),
+        ('Flags',     4,       FF_DWORD|FF_DATA,          None, 'go_swiss_maptype_flags', None),
+        ('_pad',      4,       FF_DWORD|FF_DATA,          None,               None, None),
+        ]),
+    # internal/runtime/maps.Map — the runtime header (48 bytes)
+    ('go_swiss_map', [
+        ('used',        8,       FF_QWORD|FF_DATA,          None, None, None),
+        ('seed',        PTRSIZE, FF_QWORD|FF_DATA,          None, None, None),
+        ('dirPtr',      PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT, None, None),
+        ('dirLen',      PTRSIZE, FF_QWORD|FF_DATA,          None, None, None),
+        ('globalDepth', 1,       FF_BYTE|FF_DATA,           None, None, None),
+        ('globalShift', 1,       FF_BYTE|FF_DATA,           None, None, None),
+        ('writing',     1,       FF_BYTE|FF_DATA,           None, None, None),
+        # 5 bytes of alignment padding; clearSeq placed explicitly at offset 40
+        ('clearSeq',    8,       FF_QWORD|FF_DATA,          None, None, 40),
+        ]),
+    # internal/runtime/maps.table — one hash table in the directory (32 bytes)
+    ('go_swiss_table', [
+        ('used',              2, FF_WORD|FF_DATA,  None, None, None),
+        ('capacity',          2, FF_WORD|FF_DATA,  None, None, None),
+        ('growthLeft',        2, FF_WORD|FF_DATA,  None, None, None),
+        ('localDepth',        1, FF_BYTE|FF_DATA,  None, None, None),
+        # 1 byte padding; index placed explicitly at offset 8
+        ('index',             8, FF_QWORD|FF_DATA, None, None, 8),
+        ('groups_data',       PTRSIZE, FF_PTR|FF_DATA|off_flag(), OFF_CURRENT_SEGMENT, None, None),
+        ('groups_lengthMask', 8, FF_QWORD|FF_DATA, None, None, None),
+        ]),
+    ]
 
 
 def create_and_populate_struct(struct_name, struct_fields,
@@ -398,7 +389,9 @@ NAME_FLAGS = {
 TYPE_TFLAGS = {
     'uncommon': 1,
     'extraStar': 2,
-    'named': 4
+    'named': 4,
+    'regularMemory': 8,
+    'gcMaskOnDemand': 0x10
     }
 
 TYPEKIND_VALS = {
@@ -472,7 +465,9 @@ GO_BUILTIN_BITFIELDS = {
         # value_name: (value, mask)
         'tflagUncommon': (TYPE_TFLAGS['uncommon'], 0x01),
         'tflagExtraStar': (TYPE_TFLAGS['extraStar'], 0x02),
-        'tflagNamed': (TYPE_TFLAGS['named'], 0x04)
+        'tflagNamed': (TYPE_TFLAGS['named'], 0x04),
+        'tflagRegularMemory': (TYPE_TFLAGS['regularMemory'], 0x08),
+        'tflagGCMaskOnDemand': (TYPE_TFLAGS['gcMaskOnDemand'], 0x10)
         }),
     'go_NameFlags': (1, { # name flags
         'nameExported': (NAME_FLAGS['exported'], 0x1),
@@ -486,6 +481,13 @@ GO_BUILTIN_BITFIELDS = {
         'ReflexiveKey': (4, 0x4),
         'NeedKeyUpdate': (8, 0x8),
         'HashMightPanic': (16, 0x10)
+        }),
+    # Go 1.24+ Swiss table map type flags (different bit assignments)
+    'go_swiss_maptype_flags': (4, {
+        'SwissNeedKeyUpdate':  (0x1, 0x1),
+        'SwissHashMightPanic': (0x2, 0x2),
+        'SwissIndirectKey':    (0x4, 0x4),
+        'SwissIndirectElem':   (0x8, 0x8)
         })
     }
 
@@ -650,10 +652,11 @@ def map_type_structs():
                   '(did you run golang_loader_assist.py beforehand?)')
         return types_parsed, structs_created
 
-    for fn_name in ['runtime.newobject', 'runtime.convT2Enoptr',
-                    'runtime.convT2Eslice', 'runtime.convT2E',
-                    'runtime.convT2E16', 'runtime.convT2E32',
-                    'runtime.convT2E64', 'runtime.convT2Estring']:
+    for fn_name in ['runtime.newobject',
+                    'runtime.convTnoptr',
+                    'runtime.convTslice',
+                    'runtime.convTstring',
+                    'runtime.convT']:
         fn_ea = resolve_name(fn_name)
         if fn_ea == BADADDR:
             LOG.warn('could not find function %s, skipping...',
@@ -673,43 +676,23 @@ def map_type_structs():
             # mov [rsp], rbx
             # ...
             # call runtime_newobject
-            register_n = -1
             xref_func = get_func(newobject_xref.frm)
             go_type_addr = BADADDR
             if not xref_func or xref_func.start_ea == BADADDR:
                 continue
 
+            # Go 1.17+ register-based ABI: the *_type argument is passed
+            # in RAX (first integer register). Scan back from the call site
+            # for LEA RAX, [RIP+type_offset] — opcode byte 0x8D, Op1.reg==0.
             inst = DecodePreviousInstruction(newobject_xref.frm)
             while inst and inst.ea != BADADDR:
                 if inst.ea < xref_func.start_ea:
-                    # we went past the actual function
-                    LOG.debug('inst went past the function EA, wat..')
+                    LOG.debug('inst went past the function EA, skipping')
                     break
-
-                if register_n == -1:
-                    # is it the mov [rsp], xxx instruction?
-                    if inst.Op1.specflag1: # SIB byte in effect
-                        regsize = get_dtype_size(inst.Op1.dtype)
-                        base_reg_n = inst.Op1.specflag2 & 7
-                        if idaapi.get_reg_name(base_reg_n, regsize) == 'rsp' \
-                                and inst.Op1.addr == 0:
-                            register_n = inst.Op2.reg
-
-                else:
-                    # is it the lea xxx, unk_XXXXXX instruction?
-                    if inst.Op1.reg == register_n and \
-                            get_byte(inst.ea+1) == 0x8D:
-
-                        # assure second operand is an immediate value
-                        if inst.Op2.type == 2:
-                            go_type_addr = inst.Op2.addr
-                        else:
-                            # it's grabbing it from a struct field
-                            # or something. ignore it.  we're most
-                            # likely in the "runtime" module anyway.
-                            pass
-
-                        break
+                if inst.Op1.reg == 0 and get_byte(inst.ea + 1) == 0x8D:
+                    if inst.Op2.type == 2:
+                        go_type_addr = inst.Op2.addr
+                    break
                 inst = DecodePreviousInstruction(inst.ea)
 
             if go_type_addr != BADADDR and not ida_bytes.is_struct(
@@ -844,7 +827,8 @@ def declare_and_parse_go_type(ea):
     if type_kind == TYPEKIND_VALS['kindFunc'][0]:
         type_kind_name = 'go_type_metadata_func'
     elif type_kind == TYPEKIND_VALS['kindMap'][0]:
-        type_kind_name = 'go_type_metadata_map'
+        type_kind_name = 'go_swiss_maptype' if uses_swiss_maps() \
+                         else 'go_type_metadata_map'
     elif type_kind == TYPEKIND_VALS['kindPtr'][0]:
         type_kind_name = 'go_type_metadata_ptr'
     elif type_kind == TYPEKIND_VALS['kindInterface'][0]:
@@ -926,18 +910,37 @@ def nameoff(name_offset, idx):
     return GO_TYPES_RANGES[idx][0] + name_offset
 
 
+def read_name_varint(ea, off):
+    """
+    Read a ULEB128 varint from name bytes starting at ea+off.
+    Go 1.17+ encodes name lengths as ULEB128 rather than a 2-byte big-endian int.
+
+    :param ea: base effective address of go name struct
+    :param off: byte offset within the struct to start reading
+    :return: (bytes_consumed, value)
+    """
+    v = 0
+    shift = 0
+    i = 0
+    while True:
+        b = get_byte(ea + off + i)
+        v |= (b & 0x7f) << shift
+        i += 1
+        if (b & 0x80) == 0:
+            return i, v
+        shift += 7
+
+
 def get_raw_name_str(ea):
     """
     Get actual name string from name metadata at `ea`.
-    See 
+    Go 1.17+ uses a ULEB128 varint for the length starting at byte 1.
 
     :param ea: effective address of go name
     """
-    name_len_hi = get_struct_val(ea, 'go_name.length_hi')
-    name_len_lo = get_struct_val(ea, 'go_name.length_lo')
-    name_len = (name_len_hi << 8) | name_len_lo
-    return "".join([chr(x) for x in ida_bytes.get_strlit_contents(ea+3, name_len,
-                                         ida_nalt.STRTYPE_C)])
+    consumed, name_len = read_name_varint(ea, 1)
+    return "".join([chr(x) for x in ida_bytes.get_strlit_contents(
+                        ea + 1 + consumed, name_len, ida_nalt.STRTYPE_C)])
 
 
 def get_type_name(ea):
@@ -1077,7 +1080,8 @@ def create_structfields(ea, num_fields):
     kind_datatypes = {
         TYPEKIND_VALS['kindSlice'][0]: 'go_slice',
         TYPEKIND_VALS['kindChan'][0]: FF_INT|FF_DATA,
-        TYPEKIND_VALS['kindMap'][0]: 'go_hmap',
+        TYPEKIND_VALS['kindMap'][0]: 'go_swiss_map' if uses_swiss_maps()
+                                    else 'go_hmap',
         TYPEKIND_VALS['kindString'][0]: 'go_string',
         TYPEKIND_VALS['kindFloat32'][0]: FF_FLOAT,
         TYPEKIND_VALS['kindFloat64'][0]: FF_DOUBLE,
@@ -1270,6 +1274,137 @@ def create_structfields(ea, num_fields):
         
 
 
+def build_moduledata_fields(go_version):
+    """
+    Build the go_runtime_moduledata field list for the given go_version.
+    Fields differ across Go 1.18/1.20/1.22 due to struct additions.
+
+    :param go_version: (major, minor) tuple, e.g. (1, 22)
+    :return: list of field tuples for create_and_populate_struct
+    """
+    P = OFF_CURRENT_SEGMENT
+    fields = [
+        ('pcHeader',    PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('funcnametab', 'go_slice', None, None, None, None),
+        ('cutab',       'go_slice', None, None, None, None),
+        ('filetab',     'go_slice', None, None, None, None),
+        ('pctab',       'go_slice', None, None, None, None),
+        ('pclntable',   'go_slice', None, None, None, None),
+        ('ftab',        'go_slice', None, None, None, None),
+        ('findfunctab', 8,       FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('minpc',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('maxpc',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('text',   PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('etext',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('noptrdata',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('enoptrdata', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('data',   PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('edata',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('bss',    PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('ebss',   PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('noptrbss',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('enoptrbss', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+    ]
+    # Go 1.20+: coverage counter region added between enoptrbss and end
+    if go_version >= (1, 20):
+        fields += [
+            ('covctrs',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+            ('ecovctrs', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ]
+    fields += [
+        ('end',    PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('gcdata', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('gcbss',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('types',  PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('etypes', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        # Go 1.18+: rodata and gofunc (go.func.*) section bases
+        ('rodata', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('gofunc', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+        ('textsectmap', 'go_slice', None, None, None, None),
+        ('typelinks',   'go_slice', None, None, None, None),
+        ('itablinks',   'go_slice', None, None, None, None),
+        ('ptab',        'go_slice', None, None, None, None),
+        ('pluginpath',  'go_string', None, None, None, None),
+        ('pkghashes',   'go_slice', None, None, None, None),
+    ]
+    # Go 1.22+: linker-built init dependency task slice
+    if go_version >= (1, 22):
+        fields += [
+            ('inittasks', 'go_slice', None, None, None, None),
+        ]
+    fields += [
+        ('modulename',   'go_string', None, None, None, None),
+        ('modulehashes', 'go_slice', None, None, None, None),
+        ('hasmain',  1, FF_BYTE|FF_DATA, None, None, None),
+        ('gcdatamask', 'go_runtime_bitvector', None, None, None, None),
+        ('gcbssmask',  'go_runtime_bitvector', None, None, None, None),
+        ('typemap', 'go_hmap', None, None, None, None),
+        ('bad',  1, FF_BYTE|FF_DATA, None, None, None),
+        ('next', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
+    ]
+    return fields
+
+
+def detect_go_version():
+    """
+    Detect the Go version from the pclntab magic and, when possible,
+    from the runtime.buildVersion string.
+
+    Returns a (major, minor) tuple, e.g. (1, 22).
+    Raises an exception if the binary is not a supported Go version (1.19+).
+    """
+    gopclntab = idaapi.get_segm_by_name('.gopclntab')
+    if not gopclntab:
+        gopclntab = idaapi.get_segm_by_name('__gopclntab')
+    if not gopclntab:
+        raise Exception('detect_go_version: could not find .gopclntab segment')
+
+    magic = ida_bytes.get_dword(gopclntab.start_ea)
+    if magic == PCLNTAB_MAGIC_GO118:
+        version_floor = (1, 18)
+    elif magic == PCLNTAB_MAGIC_GO120:
+        version_floor = (1, 20)
+    else:
+        raise Exception(
+            'detect_go_version: unrecognized pclntab magic 0x%08x. '
+            'Only Go 1.19+ (pclntab magic 0x%08x or 0x%08x) is supported.'
+            % (magic, PCLNTAB_MAGIC_GO118, PCLNTAB_MAGIC_GO120))
+
+    # Try runtime.buildVersion for the exact minor version.
+    # It is a go_string {*byte, int} at a well-known symbol.
+    bv_ea = resolve_name('runtime.buildVersion')
+    if bv_ea != BADADDR:
+        str_ptr = ida_bytes.get_qword(bv_ea)
+        str_len = ida_bytes.get_qword(bv_ea + 8)
+        if str_ptr != 0 and 4 <= str_len <= 32:
+            raw = ida_bytes.get_strlit_contents(str_ptr, str_len, 0)
+            if raw:
+                version_str = ''.join(chr(b) for b in raw)
+                m = re.match(r'^go(\d+)\.(\d+)', version_str)
+                if m:
+                    detected = (int(m.group(1)), int(m.group(2)))
+                    if detected >= version_floor:
+                        LOG.info('detected Go version %d.%d from buildVersion',
+                                 detected[0], detected[1])
+                        return detected
+
+    LOG.info('could not read runtime.buildVersion; '
+             'assuming Go %d.%d from pclntab magic',
+             version_floor[0], version_floor[1])
+    return version_floor
+
+
+def uses_swiss_maps():
+    """
+    Returns True if the binary uses Go 1.24+ Swiss table maps.
+    Checks both the version and the presence of Swiss-specific symbols
+    so that GOEXPERIMENT=noswissmap builds on Go 1.24+ are handled correctly.
+    """
+    if GO_VERSION < (1, 24):
+        return False
+    return resolve_name('internal/runtime/maps.(*Map).PutSlot') != BADADDR
+
+
 def populate_builtin_structs():
     """
     creates useful builtin/runtime structures
@@ -1277,6 +1412,12 @@ def populate_builtin_structs():
     for struct_name, struct_data in GO_BUILTIN_STRUCTS:
         LOG.info('Adding struct %s...', struct_name)
         create_and_populate_struct(struct_name, struct_data)
+
+    if uses_swiss_maps():
+        LOG.info('registering Go 1.24+ Swiss map structs...')
+        for struct_name, struct_data in GO_SWISS_MAP_STRUCTS:
+            LOG.info('Adding struct %s...', struct_name)
+            create_and_populate_struct(struct_name, struct_data)
 
 
 ## see https://github.com/golang/go/blob/release-branch.go1.12/src/runtime/symtab.go#L248
@@ -1336,7 +1477,9 @@ def create_name(type_ea, type_struct):
                   name_ea)
         return (False, None, None, None)
 
-    name_struct_len = 3 + len(str_value)
+    # Go 1.17+: header is 1 (flags) + varint bytes + name string
+    str_consumed, _ = read_name_varint(name_ea, 1)
+    name_struct_len = 1 + str_consumed + len(str_value)
     LOG.debug('creating go_name of size %d at 0x%x',
               name_struct_len, name_ea)
 
@@ -1366,23 +1509,21 @@ def get_name_info(name_ea):
 
     name_flags = get_byte(name_ea)
 
-    # (go_name.length_hi << 8) | go_name.length_lo
-    str_len = \
-            ((ida_bytes.get_byte(name_ea + 1) << 8) & 0xffff) | \
-             (ida_bytes.get_byte(name_ea + 2) & 0xffff)
+    # Go 1.17+: name length is a ULEB128 varint starting at byte 1
+    str_consumed, str_len = read_name_varint(name_ea, 1)
+    str_start = name_ea + 1 + str_consumed
 
-    str_value = "".join([chr(x) for x in ida_bytes.get_strlit_contents(name_ea+3, str_len, 0)])
+    str_value = "".join([chr(x) for x in ida_bytes.get_strlit_contents(str_start, str_len, 0)])
 
     if get_struct_val(name_ea, 'go_name.flags') & \
             NAME_FLAGS['tagFollowsName']:
-        tag_ea = name_ea + 3 + str_len
-        tag_len = \
-                ((ida_bytes.get_byte(tag_ea) << 8) & 0xffff) | \
-                 (ida_bytes.get_byte(tag_ea + 1) & 0xffff)
+        tag_ea = str_start + str_len
+        tag_consumed, tag_len = read_name_varint(tag_ea, 0)
         if tag_len > 0:
             LOG.debug('0x%x contains %d byte long tag',
                       tag_ea, tag_len)
-            tag_value = ida_bytes.get_strlit_contents(tag_ea+2, tag_len, 0)
+            tag_value = ida_bytes.get_strlit_contents(
+                            tag_ea + tag_consumed, tag_len, 0)
             LOG.debug('tag: %s', tag_value)
 
     # TODO: pkgPath
@@ -1511,11 +1652,25 @@ def create_imethod_struct(idx, types_ea):
 
 
 def main():
+    global GO_VERSION
+    LOG.info('detecting Go version...')
+    try:
+        GO_VERSION = detect_go_version()
+    except Exception as ex:
+        LOG.error('Go version detection failed: %s', ex)
+        return
+    LOG.info('Go version: %d.%d', GO_VERSION[0], GO_VERSION[1])
+
     LOG.info('populating built-in bitfields...')
     populate_builtin_bitfields()
 
     LOG.info('populating built-in runtime structs...')
     populate_builtin_structs()
+
+    LOG.info('registering go_runtime_moduledata for Go %d.%d...',
+             GO_VERSION[0], GO_VERSION[1])
+    create_and_populate_struct('go_runtime_moduledata',
+                               build_moduledata_fields(GO_VERSION))
 
     LOG.info('finding and declaring moduledata structs...')
     moduledata_ea = find_runtime_firstmoduledata()
