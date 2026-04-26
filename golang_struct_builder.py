@@ -21,7 +21,7 @@ import ida_segment
 import ida_typeinf
 from ida_funcs import get_func
 from ida_name import get_name_ea, get_name, set_name, \
-        SN_PUBLIC, is_in_nlist
+        SN_PUBLIC, SN_NOWARN, is_in_nlist
 from ida_bytes import get_byte, STRCONV_ESCAPE
 from idaapi import off_flag, enum_flag
 import re
@@ -612,6 +612,199 @@ def resolve_name(name):
     return origret
 
 
+def scan_pclntab_methods():
+    """
+    Fourth-pass recovery for Go struct types whose go_type descriptor was
+    eliminated by the compiler (stack-allocated structs never boxed into an
+    interface or passed to reflect).
+
+    IDA already parsed the pclntab and named every function.  Pointer-receiver
+    method names follow the pattern:
+
+        <pkg_path>.(*TypeName).MethodName
+
+    e.g. "main.(*Thing).PrintMe"
+
+    We collect every unique (package, TypeName) pair, skip anything already in
+    STRUCT_REGISTRY, and create an empty named IDA struct as a placeholder.
+    The analyst can then populate the fields manually in the decompiler.
+
+    Returns (types_delta, structs_delta).
+    """
+    # IDA stores Go pointer-receiver methods using _ptr_ instead of (*...).
+    # e.g. "main.(*Thing).PrintMe" is stored as "main._ptr_Thing.PrintMe".
+    # Package path separators (/) become underscores in IDA names.
+    METHOD_RE = re.compile(
+        r'^(.+)\._ptr_([A-Za-z_][A-Za-z0-9_]*)\.([A-Za-z_][A-Za-z0-9_]*)$'
+    )
+
+    seen    = set()   # (pkg, typename) pairs we've already handled this run
+    created = 0
+    names_checked = 0
+    names_matched = 0
+
+    # Names() covers every named address in the IDB — functions, labels, data.
+    # This is more reliable than Functions() which only covers IDA-recognised
+    # function start EAs (Go methods are sometimes not all recognised).
+    for _ea, raw_name in Names():
+        names_checked += 1
+        m = METHOD_RE.match(raw_name)
+        if not m:
+            continue
+        names_matched += 1
+        pkg      = m.group(1)
+        typename = m.group(2)
+        # Skip itab/linkname/etc. pseudo-package prefixes like "go:itab"
+        if ':' in pkg:
+            continue
+        key = (pkg, typename)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        # IDA already uses underscores for package path separators, so pkg is
+        # already a flat identifier like "main" or "internal_sync".
+        struct_name = 'go_struct__%s_%s' % (pkg, typename)
+
+        # Skip if the struct was already created by an earlier pass.
+        existing_sid = ida_struct.get_struc_id(struct_name)
+        if existing_sid != BADADDR:
+            LOG.debug('scan_pclntab_methods: %s already exists, skipping', struct_name)
+            continue
+        registry_vals = [v[1] if isinstance(v, tuple) else v
+                         for v in STRUCT_REGISTRY.values()]
+        if struct_name in registry_vals:
+            LOG.debug('scan_pclntab_methods: %s already in STRUCT_REGISTRY, skipping', struct_name)
+            continue
+
+        LOG.info('scan_pclntab_methods: creating placeholder struct %s '
+                 '(go_type optimized out; receiver seen in %s)', struct_name, raw_name)
+        sid = ida_struct.add_struc(BADADDR, struct_name, 0)
+        if sid == BADADDR:
+            LOG.warning('scan_pclntab_methods: add_struc failed for %s', struct_name)
+        else:
+            # IDA hides zero-member structs from the Structures view.
+            # Add a single placeholder byte so the struct is visible.
+            sptr = ida_struct.get_struc(sid)
+            ret = ida_struct.add_struc_member(sptr, '_unknown', 0,
+                                              idc.FF_BYTE | idc.FF_DATA,
+                                              None, 1)
+            if ret != 0:
+                LOG.warning('scan_pclntab_methods: could not add placeholder '
+                            'member to %s (err=%d)', struct_name, ret)
+            created += 1
+
+    LOG.info('scan_pclntab_methods: checked %d names, %d matched method pattern, '
+             'created %d placeholder structs', names_checked, names_matched, created)
+    return 0, created
+
+
+def scan_types_section():
+    """
+    Brute-force scan of the types section for struct type descriptors
+    that weren't found via typelinks or newobject/convT xrefs.
+
+    Walks the section at 8-byte increments and applies multi-field
+    heuristics to identify real go_type headers:
+      - size > 0 and <= 16 MB
+      - ptrdata <= size
+      - align is a power of 2
+      - kind & 0x1f == kindStruct
+
+    False positives that slip through are harmless: declare_and_parse_go_type
+    will fail the GO_TYPES_RANGES check or create_struct will reject the
+    misaligned bytes.
+    """
+    if not GO_TYPES_RANGES:
+        return 0, 0
+
+    # Field offsets within go_type0 — these are invariant for Go 1.18+
+    # size(8) ptrdata(8) hash(4) tflag(1) align(1) fieldalign(1) kind(1)
+    OFF_SIZE     = 0
+    OFF_PTRDATA  = 8
+    OFF_HASH     = 16
+    OFF_ALIGN    = 21
+    OFF_KIND     = 23
+
+    go_type0_size = get_ida_struc_size('go_type0')
+    types_start, types_end = GO_TYPES_RANGES[0]
+    types_found  = 0
+    structs_found = 0
+
+    LOG.info('scan_types_section: scanning 0x%x – 0x%x', types_start, types_end)
+    ea = types_start
+    while ea + go_type0_size <= types_end:
+        kind_byte = ida_bytes.get_byte(ea + OFF_KIND)
+        if (kind_byte & 0x1f) == TYPEKIND_VALS['kindStruct'][0]:
+            size_val  = ida_bytes.get_qword(ea + OFF_SIZE)
+            ptrdata   = ida_bytes.get_qword(ea + OFF_PTRDATA)
+            hash_val  = ida_bytes.get_dword(ea + OFF_HASH)
+            align_val = ida_bytes.get_byte(ea  + OFF_ALIGN)
+            LOG.info('scan_types_section: kindStruct candidate 0x%x size=%d ptrdata=%d hash=0x%x align=%d',
+                     ea, size_val, ptrdata, hash_val, align_val)
+            if (0 < size_val <= 0x1000000 and
+                    ptrdata <= size_val and
+                    align_val > 0 and
+                    (align_val & (align_val - 1)) == 0):
+                td, sd = _try_process_elem_struct(ea)
+                types_found  += td
+                structs_found += sd
+            else:
+                LOG.info('scan_types_section: 0x%x failed heuristics (size=%d ptrdata=%d align=%d)',
+                         ea, size_val, ptrdata, align_val)
+        ea += 8
+
+    LOG.info('scan_types_section: found %d new structs', structs_found)
+    return types_found, structs_found
+
+
+def _try_process_elem_struct(elem_ea):
+    """
+    If `elem_ea` points to a kindStruct go_type that hasn't been
+    processed yet, declare it and create the IDA struct.
+
+    Returns (types_delta, structs_delta) — how much to increment
+    the running counters by.
+    """
+    if not any(s <= elem_ea < e for s, e in GO_TYPES_RANGES):
+        return 0, 0
+    if elem_ea in STRUCT_REGISTRY:
+        return 0, 0
+    elem_kind = (get_struct_val(elem_ea, 'go_type0.kind') & 0x1f)
+    if elem_kind != TYPEKIND_VALS['kindStruct'][0]:
+        return 0, 0
+    types_delta = 0
+    structs_delta = 0
+    if not ida_bytes.is_struct(ida_bytes.get_flags(elem_ea)):
+        type_struct = declare_and_parse_go_type(elem_ea)
+        if type_struct is not None:
+            success, type_name, _, _ = create_name(elem_ea, type_struct)
+            if success and not is_in_nlist(elem_ea):
+                normalized_name = normalize_name(type_name, elem_ea)
+                set_name(elem_ea, 'go_type__' + normalized_name, SN_NOWARN)
+                types_delta = 1
+    create_go_struct(elem_ea)
+    structs_delta = 1
+    return types_delta, structs_delta
+
+
+def _follow_elem(type_ea, typekind):
+    """
+    For a kindPtr or kindSlice go_type at `type_ea`, return the
+    effective address of the element type.  Returns BADADDR on error.
+    """
+    go_type_size = get_ida_struc_size('go_type0')
+    meta_ea = type_ea + go_type_size
+    try:
+        if typekind == TYPEKIND_VALS['kindPtr'][0]:
+            return get_struct_val(meta_ea, 'go_type_metadata_ptr._elem')
+        elif typekind == TYPEKIND_VALS['kindSlice'][0]:
+            return get_struct_val(meta_ea, 'go_type_metadata_slice.elem')
+    except Exception:
+        pass
+    return BADADDR
+
+
 def map_type_structs():
     """
     Scan and recursively declare go types, creating new names where
@@ -629,24 +822,35 @@ def map_type_structs():
         if not ida_bytes.is_struct(ida_bytes.get_flags(type_ea)):
             LOG.debug('parsing go_type data at %x', type_ea)
             type_struct = declare_and_parse_go_type(type_ea)
-            if type_struct != None:
+            if type_struct is not None:
                 # give it a unique name
                 success, type_name, type_tag, type_pkgdata = \
                         create_name(type_ea, type_struct)
                 if success and not is_in_nlist(type_ea):
                     LOG.debug('created go_name for %s', type_name)
                     normalized_name = normalize_name(type_name, type_ea)
-                    set_name(type_ea, 'go_type__' + normalized_name)
+                    set_name(type_ea, 'go_type__' + normalized_name, SN_NOWARN)
                     types_parsed += 1
 
-                # create new IDA structure out of the struct reflect
-                # data
-                typekind = (get_struct_val(type_ea, 'go_type0.kind') & 0x1f)
-                if typekind == TYPEKIND_VALS['kindStruct'][0]:
-                    create_go_struct(type_ea)
-                    structs_created += 1
-                elif typekind == TYPEKIND_VALS['kindInterface'][0]:
-                    LOG.info('go_interface found at 0x%x', type_ea)
+            # Always check typekind via raw reads — get_struct_val works
+            # even when go_type stamping failed, so create_go_struct can
+            # still succeed for struct types like user-defined structs.
+            typekind = (get_struct_val(type_ea, 'go_type0.kind') & 0x1f)
+            if typekind == TYPEKIND_VALS['kindStruct'][0]:
+                create_go_struct(type_ea)
+                structs_created += 1
+            elif typekind == TYPEKIND_VALS['kindInterface'][0]:
+                LOG.info('go_interface found at 0x%x', type_ea)
+            elif typekind in (TYPEKIND_VALS['kindPtr'][0],
+                              TYPEKIND_VALS['kindSlice'][0]):
+                # *T or []T in typelinks — follow elem to catch struct
+                # types (e.g. Thing via *Thing) that aren't directly
+                # registered in typelinks.
+                elem_ea = _follow_elem(type_ea, typekind)
+                if elem_ea != BADADDR:
+                    td, sd = _try_process_elem_struct(elem_ea)
+                    types_parsed += td
+                    structs_created += sd
 
 
     runtime_newobject_fn = resolve_name('runtime.newobject')
@@ -679,7 +883,9 @@ def map_type_structs():
                 continue
 
             inst = DecodePreviousInstruction(newobject_xref.frm)
-            while inst and inst.ea != BADADDR:
+            backscan = 0
+            while inst and inst.ea != BADADDR and backscan < 64:
+                backscan += 1
                 if inst.ea < xref_func.start_ea:
                     LOG.debug('inst went past the function EA, skipping')
                     break
@@ -701,7 +907,7 @@ def map_type_structs():
                     if success and not is_in_nlist(go_type_addr):
                         LOG.debug('created go_name for %s', type_name)
                         normalized_name = normalize_name(type_name, go_type_addr)
-                        set_name(go_type_addr, 'go_type__' + normalized_name)
+                        set_name(go_type_addr, 'go_type__' + normalized_name, SN_NOWARN)
                         types_parsed += 1
 
                     # create new IDA structure out of the struct reflect
@@ -714,6 +920,31 @@ def map_type_structs():
                         LOG.info('go_interface found at 0x%x',
                                  go_type_addr)
                         declare_interface(go_type_addr)
+                    elif typekind in (TYPEKIND_VALS['kindPtr'][0],
+                                      TYPEKIND_VALS['kindSlice'][0]):
+                        elem_ea = _follow_elem(go_type_addr, typekind)
+                        if elem_ea != BADADDR:
+                            td, sd = _try_process_elem_struct(elem_ea)
+                            types_parsed += td
+                            structs_created += sd
+
+    # Third pass: brute-force scan of the types section for struct
+    # descriptors not reachable via typelinks or convT/newobject xrefs
+    # (e.g. stack-allocated named structs with no interface usage).
+    td, sd = scan_types_section()
+    types_parsed  += td
+    structs_created += sd
+
+    # Fourth pass: harvest receiver type names from IDA's function name table.
+    # Go pointer-receiver methods like "main.(*Thing).PrintMe" are always in
+    # pclntab even when the struct's go_type descriptor was eliminated by the
+    # compiler (stack-allocated, no interface/reflect usage).  Create a named
+    # placeholder IDA struct for every such type not already processed so that
+    # the analyst can see the struct name in the decompiler and add fields
+    # manually.
+    td, sd = scan_pclntab_methods()
+    types_parsed  += td
+    structs_created += sd
 
     return types_parsed, structs_created
 
@@ -753,14 +984,17 @@ def create_go_struct(ea):
     fields_ea = type_kind_ea + fields_soff
     num_fields = get_struct_val(fields_ea, 'go_array.len')
     new_struct_mptr = None
-    LOG.debug('struct %s at 0x%x has %d fields',
-              struct_name, fields_ea, num_fields)
+    LOG.info('create_go_struct: %s at 0x%x: type_struct_size=%d num_fields=%d',
+             struct_name, ea, type_struct_size, num_fields)
     STRUCT_REGISTRY[ea] = (new_struct_mptr, struct_name)
+    if num_fields == 0:
+        LOG.warning('create_go_struct: %s (0x%x) has 0 fields, skipping IDA struct creation',
+                    struct_name, ea)
     if num_fields > 0:
         fields_ptr_ea = get_struct_val(fields_ea,
                                        'go_array.data')
-        LOG.debug('creating %d structfields at 0x%x',
-                  num_fields, fields_ptr_ea)
+        LOG.info('create_go_struct: creating %d structfields at 0x%x for %s',
+                 num_fields, fields_ptr_ea, struct_name)
         field_list, tag_list, tinfo_list = \
                 create_structfields(fields_ptr_ea, num_fields)
         LOG.debug('0x%x: fields: %s', ea, field_list)
@@ -807,9 +1041,10 @@ def declare_and_parse_go_type(ea):
 
     if not ida_bytes.create_struct(ea, type_struct_size,
                                    type_struct.id):
-        LOG.error('could not create go_type%d struct ' \
-                  'at 0x%x', type_idx, ea)
-        return None
+        # Non-fatal: get_struct_val reads raw bytes so callers can still
+        # read type fields and call create_go_struct without the overlay.
+        LOG.warning('could not stamp go_type%d struct at 0x%x, '
+                    'continuing without overlay', type_idx, ea)
 
     type_kind = (get_struct_val(ea, 'go_type0.kind') & 0x1f)
     type_kind_id = -1
@@ -849,7 +1084,7 @@ def declare_and_parse_go_type(ea):
         LOG.debug('adding go_type struct metadata %s of %d bytes ' \
                   'at 0x%x',
                   type_kind_name, type_kind_size, type_kind_ea)
-        ida_bytes.del_items(type_kind_ea, type_kind_size)
+        ida_bytes.del_items(type_kind_ea, 0, type_kind_size)
         if not ida_bytes.create_struct(type_kind_ea, type_kind_size,
                 type_kind_id):
             LOG.error('could not declare typekind %s struct at ' \
@@ -866,7 +1101,7 @@ def declare_and_parse_go_type(ea):
         uncommon_struct_size = ida_struct.get_struc_size(uncommon_sptr)
         LOG.debug('Declaring uncommon type data at 0x%x',
                   uncommon_data_ea)
-        ida_bytes.del_items(uncommon_data_ea, uncommon_struct_size)
+        ida_bytes.del_items(uncommon_data_ea, 0, uncommon_struct_size)
         if not ida_bytes.create_struct(uncommon_data_ea,
                                        uncommon_struct_size,
                                        uncommon_struct_id):
@@ -916,13 +1151,17 @@ def read_name_varint(ea, off):
     v = 0
     shift = 0
     i = 0
-    while True:
+    # Go name lengths fit in at most 3 ULEB128 bytes (<2M chars).
+    # Cap at 10 to guard against BADADDR/unmapped reads (0xFF loop).
+    while i < 10:
         b = get_byte(ea + off + i)
         v |= (b & 0x7f) << shift
         i += 1
         if (b & 0x80) == 0:
             return i, v
         shift += 7
+    LOG.warning('read_name_varint: unterminated varint at 0x%x+%d', ea, off)
+    return i, v
 
 
 def get_raw_name_str(ea):
@@ -1014,7 +1253,7 @@ def declare_interface(ea):
         imethod_name = get_raw_name_str(name_offset)
         LOG.info('found interface method %s.%s()',
                  iface_name, imethod_name)
-        ida_bytes.del_items(mhdr_entry_ea, imethod_struc_size)
+        ida_bytes.del_items(mhdr_entry_ea, 0, imethod_struc_size)
         ida_bytes.create_struct(mhdr_entry_ea,
                                 imethod_struc_size,
                                 ida_struct.get_struc_id(imethod_struc_name))
@@ -1093,9 +1332,13 @@ def create_structfields(ea, num_fields):
     fields = []
     tags = []
     tinfos = []
+    if num_fields > 512:
+        LOG.error('create_structfields: implausible num_fields=%d at 0x%x, skipping',
+                  num_fields, ea)
+        return fields, tags, tinfos
     for i in range(0, num_fields):
         fs_ea = ea + (i * structfield_size)
-        ida_bytes.del_items(fs_ea, structfield_size)
+        ida_bytes.del_items(fs_ea, 0, structfield_size)
         ida_bytes.create_struct(fs_ea, structfield_size,
                                 structfield_id)
         fieldname_ea = get_struct_val(fs_ea,
@@ -1338,7 +1581,8 @@ def build_moduledata_fields(go_version):
         ('hasmain',  1, FF_BYTE|FF_DATA, None, None, None),
         ('gcdatamask', 'go_runtime_bitvector', None, None, None, None),
         ('gcbssmask',  'go_runtime_bitvector', None, None, None, None),
-        ('typemap', 'go_hmap', None, None, None, None),
+        # typemap is a Go map variable — stored as a pointer to hmap, not inline
+        ('typemap', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
         ('bad',  1, FF_BYTE|FF_DATA, None, None, None),
         ('next', PTRSIZE, FF_PTR|FF_DATA|off_flag(), P, None, None),
     ]
@@ -1460,8 +1704,20 @@ def create_name(type_ea, type_struct):
     types_base_ea = str_opinfo.ri.base
 
     name_ea = types_base_ea + name_offset
+    # Validate name_ea is within a known types range before reading
+    name_in_range = any(s <= name_ea < e for s, e in GO_TYPES_RANGES)
+    if not name_in_range:
+        LOG.error('name_ea 0x%x is outside types ranges, skipping', name_ea)
+        return (False, None, None, None)
+
     success, str_value, tag_value, pkgPath_value = \
             get_name_info(name_ea)
+
+    # Guard before using str_value — get_name_info may have returned False
+    if not success:
+        LOG.error('could not get name info at %x', name_ea)
+        return (False, None, None, None)
+
     if get_struct_val(type_ea, 'go_type0.tflag') \
             & TYPE_TFLAGS['extraStar']:
         str_value = str_value[1:]
@@ -1471,11 +1727,6 @@ def create_name(type_ea, type_struct):
     if (get_struct_val(type_ea, 'go_type0.tflag') \
             & TYPE_TFLAGS['named']) == 0:
         str_value = 'anonymous_type_%x' % type_ea
-
-    if not success:
-        LOG.error('could not get name info at %x',
-                  name_ea)
-        return (False, None, None, None)
 
     # Go 1.17+: header is 1 (flags) + varint bytes + name string
     str_consumed, _ = read_name_varint(name_ea, 1)
@@ -1487,13 +1738,17 @@ def create_name(type_ea, type_struct):
         LOG.error('failed to undefine data for go_name ' \
                   'at 0x%x', name_ea)
         return (False, None, None, None)
-    if not ida_bytes.create_struct(name_ea, name_struct_len,
+    # create_struct requires length == struct size; the variable-length
+    # string body is left as raw bytes after the fixed 2-byte header.
+    go_name_hdr_size = ida_struct.get_struc_size(
+                           ida_struct.get_struc(name_struct_id))
+    if not ida_bytes.create_struct(name_ea, go_name_hdr_size,
                                    name_struct_id):
         LOG.error('failed to create go_name struct at ' \
                   '0x%x', name_ea)
         return (False, None, None, None)
 
-    set_name(name_ea, 'go_name__' + normalize_name(str_value, type_ea))
+    set_name(name_ea, 'go_name__' + normalize_name(str_value, type_ea), SN_NOWARN)
 
     return (True, str_value, tag_value, pkgPath_value)
 
@@ -1513,7 +1768,10 @@ def get_name_info(name_ea):
     str_consumed, str_len = read_name_varint(name_ea, 1)
     str_start = name_ea + 1 + str_consumed
 
-    str_value = "".join([chr(x) for x in ida_bytes.get_strlit_contents(str_start, str_len, 0)])
+    raw = ida_bytes.get_strlit_contents(str_start, str_len, 0)
+    if raw is None:
+        return (False, None, None, None)
+    str_value = "".join([chr(x) for x in raw])
 
     if get_struct_val(name_ea, 'go_name.flags') & \
             NAME_FLAGS['tagFollowsName']:
